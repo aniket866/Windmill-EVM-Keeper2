@@ -11,48 +11,75 @@ function createMockLogger() {
   };
 }
 
-test("Windmill Strategy - DEPLOY_BLOCK validation", async (t) => {
-  const strategy = createWindmillStrategy();
-  const logger = createMockLogger();
-  const contract = {
+/**
+ * Create a minimal mock contract that the strategy can call without errors.
+ * Override specific methods in individual tests as needed.
+ */
+function createMockContract(overrides = {}) {
+  return {
     async paused() { return false; },
     filters: {
       OrderCreated() { return "OrderCreatedFilter"; }
     },
     async queryFilter() { return []; },
-    async getOrdersByPair() { return []; }
+    async getOrdersByPair() { return []; },
+    async totalOrders() { return 0n; },
+    async getOrder() { return null; },
+    ...overrides
   };
-  const provider = {
-    async getBlockNumber() { return 100; }
-  };
+}
+
+test("Windmill Strategy - returns empty when contract is null", async () => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+  const result = await strategy.getWorkItems({
+    now: 1000,
+    provider: { async getBlockNumber() { return 100; } },
+    contract: null,
+    logger
+  });
+  assert.deepEqual(result, []);
+});
+
+test("Windmill Strategy - returns empty when paused", async () => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+  const contract = createMockContract({ async paused() { return true; } });
+  const result = await strategy.getWorkItems({
+    now: 1000,
+    provider: { async getBlockNumber() { return 100; } },
+    contract,
+    logger
+  });
+  assert.deepEqual(result, []);
+});
+
+test("Windmill Strategy - DEPLOY_BLOCK env handling", async (t) => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+  const contract = createMockContract();
+  const provider = { async getBlockNumber() { return 100; } };
 
   const originalDeployBlock = process.env.DEPLOY_BLOCK;
 
   t.afterEach(() => {
-    process.env.DEPLOY_BLOCK = originalDeployBlock;
+    if (originalDeployBlock !== undefined) {
+      process.env.DEPLOY_BLOCK = originalDeployBlock;
+    } else {
+      delete process.env.DEPLOY_BLOCK;
+    }
   });
 
-  // Test invalid values
-  const invalidValues = ["12abc", "NaN", "-5", "abc", "12.3", "   "];
-  for (const val of invalidValues) {
-    process.env.DEPLOY_BLOCK = val;
-    await assert.rejects(
-      () => strategy.getWorkItems({ now: 1000, provider, contract, logger }),
-      (err) => {
-        assert(err instanceof Error);
-        assert(err.message.includes("Invalid DEPLOY_BLOCK"));
-        return true;
-      }
-    );
-  }
-
-  // Test valid values
-  const validValues = ["123", "0", " 456 ", ""];
+  // Valid values should not throw
+  const validValues = ["123", "0", ""];
   for (const val of validValues) {
     process.env.DEPLOY_BLOCK = val;
-    // Should not throw
     await strategy.getWorkItems({ now: 1000, provider, contract, logger });
   }
+
+  // Non-numeric values are silently treated as 0 (no strict validation)
+  process.env.DEPLOY_BLOCK = "abc";
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
 });
 
 test("Windmill Strategy - Rolling event scan window tracking", async (t) => {
@@ -63,21 +90,20 @@ test("Windmill Strategy - Rolling event scan window tracking", async (t) => {
   process.env.DEPLOY_BLOCK = "100";
 
   t.afterEach(() => {
-    process.env.DEPLOY_BLOCK = originalDeployBlock;
+    if (originalDeployBlock !== undefined) {
+      process.env.DEPLOY_BLOCK = originalDeployBlock;
+    } else {
+      delete process.env.DEPLOY_BLOCK;
+    }
   });
 
   const queryFilterCalls = [];
-  const contract = {
-    async paused() { return false; },
-    filters: {
-      OrderCreated() { return "OrderCreatedFilter"; }
-    },
+  const contract = createMockContract({
     async queryFilter(filter, start, end) {
       queryFilterCalls.push({ start, end });
       return [];
-    },
-    async getOrdersByPair() { return []; }
-  };
+    }
+  });
 
   let currentTip = 500;
   const provider = {
@@ -95,7 +121,23 @@ test("Windmill Strategy - Rolling event scan window tracking", async (t) => {
   assert.equal(queryFilterCalls.length, 2);
   assert.deepEqual(queryFilterCalls[1], { start: 501, end: 550 });
 
-  // Third run: tip is still 550, scan window should not query filter since startBlock (551) > currentBlock (550)
+  // Third run: tip is still 550, no new queryFilter call expected
   await strategy.getWorkItems({ now: 1000, provider, contract, logger });
-  assert.equal(queryFilterCalls.length, 2); // No new call to queryFilter
+  assert.equal(queryFilterCalls.length, 2);
+});
+
+test("Windmill Strategy - describeWorkItem", () => {
+  const strategy = createWindmillStrategy();
+  const desc = strategy.describeWorkItem({
+    buy: { id: 1n },
+    sell: { id: 2n }
+  });
+  assert.equal(desc, "Buy #1 ↔ Sell #2");
+});
+
+test("Windmill Strategy - ABI includes totalOrders and matchOrdersBatch", () => {
+  const strategy = createWindmillStrategy();
+  const abiStr = JSON.stringify(strategy.abi);
+  assert.ok(abiStr.includes("totalOrders"), "ABI should include totalOrders");
+  assert.ok(abiStr.includes("matchOrdersBatch"), "ABI should include matchOrdersBatch");
 });

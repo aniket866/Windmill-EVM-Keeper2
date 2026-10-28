@@ -2,27 +2,14 @@ import { ethers } from "ethers";
 
 const WINDMILL_EXCHANGE_ABI = [
   "function paused() view returns (bool)",
+  "function totalOrders() view returns (uint256)",
   "function getOrdersByPair(address tokenA, address tokenB, uint256 cursor, uint256 limit) view returns (uint256[])",
   "function getOrder(uint256 orderId) view returns (tuple(uint256 id, address maker, bool isBuy, bool active, address tokenIn, address tokenOut, uint256 amountIn, uint256 remainingIn, uint256 startPrice, int256 slope, uint256 minPrice, uint256 maxPrice, uint256 createdAt, uint256 expiry))",
   "function currentPrice(uint256 orderId, uint256 timestamp) view returns (uint256)",
   "function matchOrders(uint256 buyOrderId, uint256 sellOrderId, uint256 deadline)",
+  "function matchOrdersBatch(uint256 orderId, uint256[] counterOrderIds, uint256 deadline)",
   "event OrderCreated(uint256 indexed orderId, address indexed maker, address indexed tokenIn, address tokenOut, uint256 amountIn, bool isBuy)"
 ];
-
-const pairsMap = new Map([
-  ["0x5fbdb2315678afecb367f032d93f642f64180aa3-0xe7f1725e7734ce288f8367e1bb143e90bb3f0512", {
-    token0: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
-    token1: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"
-  }],
-  ["0x0165878a594ca255338adfa4d48449f69242eb8f-0xa513e6e4b8f2a923d98304ec87f64353c4d5c853", {
-    token0: "0x0165878A594ca255338adfa4d48449f69242Eb8F",
-    token1: "0xa513E6E4b8f2a923D98304ec87F64353C4D5C853"
-  }],
-  ["0x7b79995e5f793a07bc00c21412e50ecae098e7f9-0x1c7d4b196cb0c7b01d743fbc6116a902379c7238", {
-    token0: "0x7b79995e5f793A07Bc00c21412e50Ecae098E7f9",
-    token1: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"
-  }]
-]);
 
 /**
  * @param {string} tokenA
@@ -34,9 +21,25 @@ function getPairKey(tokenA, tokenB) {
   return `${t0.toLowerCase()}-${t1.toLowerCase()}`;
 }
 
+/**
+ * Compare two BigInt values for Array.prototype.sort().
+ * Returns -1, 0, or 1 (must never return a BigInt to sort()).
+ * @param {bigint} a
+ * @param {bigint} b
+ * @returns {number}
+ */
+function bigintCmp(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 export function createWindmillStrategy() {
   /** @type {number | null} */
   let lastScannedBlock = null;
+
+  /** @type {Map<string, { token0: string; token1: string }>} */
+  const pairsMap = new Map();
 
   return {
     name: "windmill",
@@ -50,16 +53,31 @@ export function createWindmillStrategy() {
      *   provider: any;
      *   contract: any;
      *   logger: any;
+     *   config: any;
      * }} params
      */
-    async getWorkItems({ now, provider, contract, logger }) {
-      const allMatches = [];
-      if (await contract.paused()) {
-        logger.warn("Exchange is paused. Skipping cycle.");
+    async getWorkItems({ now, provider, contract, logger, config }) {
+      // Guard: if contract is null the strategy cannot operate
+      if (!contract) {
+        logger.error("Windmill strategy requires a valid contract instance. Skipping cycle.");
         return [];
       }
 
-      // Discover pairs from events safely
+      const allMatches = [];
+      const nowBig = BigInt(now);
+
+      // Check if exchange is paused
+      try {
+        if (await contract.paused()) {
+          logger.warn("Exchange is paused. Skipping cycle.");
+          return [];
+        }
+      } catch (err) {
+        logger.error(`Failed to check paused state: ${err?.message || err}`);
+        return [];
+      }
+
+      // ── Discover pairs from events safely ──────────────────────────────
       try {
         let deployBlock = 0;
         if (process.env.DEPLOY_BLOCK !== undefined && process.env.DEPLOY_BLOCK !== "") {
@@ -85,36 +103,85 @@ export function createWindmillStrategy() {
                   token0: tokenIn.toLowerCase() < tokenOut.toLowerCase() ? tokenIn : tokenOut,
                   token1: tokenIn.toLowerCase() < tokenOut.toLowerCase() ? tokenOut : tokenIn
                 });
+                logger.info(`Discovered new pair from event: ${key}`);
               }
             }
           }
           lastScannedBlock = toBlock;
+          if (logs.length > 0) {
+            logger.info(`Scanned blocks ${startBlock}-${toBlock}: found ${logs.length} OrderCreated event(s)`);
+          }
+        }
+
+        // If event scanning didn't seed any pairs, attempt a direct on-chain scan of stored orders
+        if (pairsMap.size === 0) {
+          try {
+            const total = await contract.totalOrders();
+            const totalBig = typeof total === "bigint" ? total : BigInt(total.toString());
+            if (totalBig > 0n) {
+              logger.info(`Fallback discovery: scanning ${totalBig.toString()} on-chain order(s)...`);
+              for (let i = 1n; i <= totalBig; i++) {
+                try {
+                  const order = await contract.getOrder(i);
+                  if (order && order.tokenIn && order.tokenOut) {
+                    const key = getPairKey(order.tokenIn, order.tokenOut);
+                    if (!pairsMap.has(key)) {
+                      pairsMap.set(key, {
+                        token0: order.tokenIn.toLowerCase() < order.tokenOut.toLowerCase() ? order.tokenIn : order.tokenOut,
+                        token1: order.tokenIn.toLowerCase() < order.tokenOut.toLowerCase() ? order.tokenOut : order.tokenIn
+                      });
+                    }
+                  }
+                } catch {
+                  // ignore individual order read errors
+                }
+              }
+              if (pairsMap.size > 0) {
+                logger.info(`Fallback discovery: populated ${pairsMap.size} pair(s) from on-chain orders`);
+              }
+            } else {
+              logger.debug("No orders exist on-chain yet.");
+            }
+          } catch (err) {
+            logger.debug(`Fallback pair discovery failed: ${err?.message || err}`);
+          }
         }
       } catch (err) {
         logger.warn(`Event scanning warning: ${err?.message || err}`);
       }
 
+      if (pairsMap.size === 0) {
+        logger.info("No trading pairs discovered yet. Waiting for orders...");
+        return [];
+      }
+
+      logger.info(`Scanning ${pairsMap.size} trading pair(s) for matchable orders...`);
+
+      // ── Scan each pair for matchable orders ────────────────────────────
       const matchedBuyIds = new Set();
       const matchedSellIds = new Set();
 
       for (const [key, pair] of pairsMap.entries()) {
         try {
-          // Fetch active order IDs
+          // Fetch active order IDs (paginated)
           const orderIds = [];
-          let cursor = 0;
-          const limit = 500;
+          let cursor = 0n;
+          const limit = 500n;
           while (true) {
             const page = await contract.getOrdersByPair(pair.token0, pair.token1, cursor, limit);
             orderIds.push(...page);
-            if (page.length < limit) break;
+            if (BigInt(page.length) < limit) break;
             cursor += limit;
           }
 
           if (orderIds.length > 0) {
-            logger.info(`Pair ${key} orderIds: [${orderIds.map(id => id.toString()).join(", ")}]`);
+            logger.info(`Pair ${key}: ${orderIds.length} order(s) found [${orderIds.map(id => id.toString()).join(", ")}]`);
+          } else {
+            logger.debug(`Pair ${key}: no active orders`);
+            continue;
           }
 
-          // Fetch full order data and check expiration
+          // Fetch full order data and filter eligible orders
           const eligibleOrders = [];
           for (const id of orderIds) {
             try {
@@ -123,7 +190,7 @@ export function createWindmillStrategy() {
                 logger.debug(`Order ${id.toString()} is inactive`);
                 continue;
               }
-              if (order.expiry !== 0n && BigInt(now) > order.expiry) {
+              if (order.expiry !== 0n && nowBig > order.expiry) {
                 logger.debug(`Order ${id.toString()} is expired`);
                 continue;
               }
@@ -133,11 +200,16 @@ export function createWindmillStrategy() {
             }
           }
 
+          if (eligibleOrders.length === 0) {
+            logger.debug(`Pair ${key}: no eligible (active + unexpired) orders`);
+            continue;
+          }
+
           // Fetch current on-chain prices
           const pricedOrders = [];
           for (const order of eligibleOrders) {
             try {
-              const price = await contract.currentPrice(order.id, now);
+              const price = await contract.currentPrice(order.id, nowBig);
               pricedOrders.push({
                 id: order.id,
                 maker: order.maker,
@@ -156,18 +228,25 @@ export function createWindmillStrategy() {
                 price
               });
             } catch (err) {
-              logger.error(`Failed to fetch current price for order ${order.id.toString()}`, err);
+              logger.error(`Failed to fetch current price for order ${order.id.toString()}`, { error: err?.message || err });
             }
           }
 
-          const buys = pricedOrders.filter(o => o.isBuy).sort((a, b) => (b.price > a.price ? 1 : -1));
-          const sells = pricedOrders.filter(o => !o.isBuy).sort((a, b) => (a.price > b.price ? 1 : -1));
+          // Sort: buys descending by price, sells ascending by price
+          const buys = pricedOrders.filter(o => o.isBuy).sort((a, b) => bigintCmp(b.price, a.price));
+          const sells = pricedOrders.filter(o => !o.isBuy).sort((a, b) => bigintCmp(a.price, b.price));
 
           if (buys.length > 0 || sells.length > 0) {
-            logger.info(`Pair ${key}: ${buys.length} buys, ${sells.length} sells. Buys prices: [${buys.map(b => b.price.toString()).join(", ")}], Sells prices: [${sells.map(s => s.price.toString()).join(", ")}]`);
+            logger.info(`Pair ${key}: ${buys.length} buy(s), ${sells.length} sell(s)`);
+            if (buys.length > 0) {
+              logger.debug(`  Buy prices: [${buys.map(b => b.price.toString()).join(", ")}]`);
+            }
+            if (sells.length > 0) {
+              logger.debug(`  Sell prices: [${sells.map(s => s.price.toString()).join(", ")}]`);
+            }
           }
 
-          // Orderbook matching sweep
+          // Orderbook matching sweep: match highest buy with lowest sell
           for (const buy of buys) {
             if (matchedBuyIds.has(buy.id.toString())) continue;
             for (const sell of sells) {
@@ -178,15 +257,22 @@ export function createWindmillStrategy() {
                   buy.tokenIn.toLowerCase() === sell.tokenOut.toLowerCase()
                 ) {
                   if (buy.maker.toLowerCase() === sell.maker.toLowerCase()) {
-                    logger.info(`Skipping match for Buy #${buy.id.toString()} and Sell #${sell.id.toString()}: same maker address (SelfMatch prevented)`);
+                    logger.info(`Skipping self-match: Buy #${buy.id.toString()} ↔ Sell #${sell.id.toString()} (same maker)`);
                   } else {
+                    logger.info(`Match found! Buy #${buy.id.toString()} (${buy.price.toString()}) ↔ Sell #${sell.id.toString()} (${sell.price.toString()})`);
                     allMatches.push({ buy, sell });
                     matchedBuyIds.add(buy.id.toString());
                     matchedSellIds.add(sell.id.toString());
                     break;
                   }
+                } else {
+                  logger.warn(
+                    `Pair token mismatch: Buy #${buy.id.toString()} (in: ${buy.tokenIn.slice(0, 6)}... out: ${buy.tokenOut.slice(0, 6)}...) ↔ ` +
+                    `Sell #${sell.id.toString()} (in: ${sell.tokenIn.slice(0, 6)}... out: ${sell.tokenOut.slice(0, 6)}...)`
+                  );
                 }
               } else {
+                // Since sells are sorted ascending, no more matches possible for this buy
                 break;
               }
             }
@@ -194,6 +280,10 @@ export function createWindmillStrategy() {
         } catch (err) {
           logger.error(`Error processing pair ${key}: ${err?.message || err}`);
         }
+      }
+
+      if (allMatches.length > 0) {
+        logger.info(`Found ${allMatches.length} matchable order pair(s) this cycle`);
       }
 
       return allMatches;
@@ -207,50 +297,55 @@ export function createWindmillStrategy() {
      * }} params
      */
     async executeWorkItem({ item, contract, logger }) {
-      const deadline = Math.floor(Date.now() / 1000) + 60;
-      logger.info(`Executing match: buyId=${item.buy.id.toString()}, sellId=${item.sell.id.toString()}`);
-      const tx = await contract.matchOrders(item.buy.id, item.sell.id, deadline);
-      const receipt = await tx.wait();
-      
-      const banner = `
-/********************************================================================****************\\
-// ******************************************************************************************** //
-// *                                                                                          * //
-// *   🎉 🎉 🎉  ON-CHAIN TRADE MATCH & SETTLEMENT SUCCESSFUL!  🎉 🎉 🎉                       * //
-// *                                                                                          * //
-// ******************************************************************************************** //
-// *                                                                                          * //
-// *  📜 TRANSACTION DETAILS:                                                                  * //
-// *  --------------------------------------------------------------------------------------  * //
-// *  • Transaction Hash : ${receipt.hash || tx.hash}
-// *  • Settlement Status: ${receipt.status} (SUCCESS / CONFIRMED ON-CHAIN)                      * //
-// *  • Network & Chain   : Local Anvil EVM (Chain ID: 31337)                                  * //
-// *  • Exchange Contract: ${contract.target || contract.address}                            * //
-// *                                                                                          * //
-// *  --------------------------------------------------------------------------------------  * //
-// *  🛍️ BUY ORDER (#${item.buy.id.toString()}):                                                                      * //
-// *  • Trader Account   : ${item.buy.maker} (Trader 1 - Buyer)        * //
-// *  • Offered Asset    : ${ethers.formatEther(item.buy.remainingIn)} WETH                                                             * //
-// *  • Execution Price  : $${(Number(item.buy.price) / 1e27).toFixed(2)} / WETH                                                       * //
-// *                                                                                          * //
-// *  --------------------------------------------------------------------------------------  * //
-// *  🏷️ SELL ORDER (#${item.sell.id.toString()}):                                                                     * //
-// *  • Trader Account   : ${item.sell.maker} (Trader 2 - Seller)       * //
-// *  • Offered Asset    : ${ethers.formatUnits(item.sell.remainingIn, 6)} USDC                                                          * //
-// *  • Execution Price  : $${(Number(item.sell.price) / 1e27).toFixed(2)} / WETH                                                       * //
-// *  • Order State      : FILLED & SETTLED (Deactivated on-chain)                            * //
-// *                                                                                          * //
-// ******************************************************************************************** //
-\\********************************================================================****************/`;
-      console.log(banner);
-      return tx;
+      const deadline = BigInt(Math.floor(Date.now() / 1000) + 300); // 5 min deadline
+      logger.info(`Executing match: Buy #${item.buy.id.toString()} ↔ Sell #${item.sell.id.toString()}`);
+      try {
+        let tx;
+        try {
+          tx = await contract.matchOrders(item.buy.id, item.sell.id, deadline);
+        } catch (estErr) {
+          logger.warn(`Gas estimation failed for matchOrders, trying with fallback gasLimit: ${estErr?.message || estErr}`);
+          tx = await contract.matchOrders(item.buy.id, item.sell.id, deadline, { gasLimit: 800000n });
+        }
+        const receipt = await tx.wait();
+
+        // Pretty terminal output
+        try {
+          const chalkModule = await import("chalk");
+          const chalk = chalkModule.default ?? chalkModule;
+          const figletModule = await import("figlet");
+          const figlet = figletModule.default ?? figletModule;
+          const cliTable3 = await import("cli-table3");
+          const Table = cliTable3.default ?? cliTable3;
+
+          const title = figlet.textSync("MATCHED!", { horizontalLayout: "full" });
+          console.log(chalk.green(title));
+
+          const table = new Table({ head: [chalk.cyan("Field"), chalk.cyan("Value")], colWidths: [30, 80] });
+          table.push(["Tx Hash", receipt?.hash || tx?.hash]);
+          table.push(["Buy Order", `#${item.buy.id.toString()} by ${item.buy.maker}`]);
+          table.push(["Sell Order", `#${item.sell.id.toString()} by ${item.sell.maker}`]);
+          table.push(["Buy Price (ray)", item.buy.price.toString()]);
+          table.push(["Sell Price (ray)", item.sell.price.toString()]);
+          table.push(["Status", receipt?.status === 1 ? "✅ Success" : "❌ Failed"]);
+          console.log(table.toString());
+          console.log(chalk.magenta("🎉 Confetti! 🎉".padStart(30)));
+        } catch {
+          console.log("Match executed:", receipt?.hash || tx?.hash);
+        }
+
+        return tx;
+      } catch (err) {
+        logger.error(`Failed to execute match Buy #${item.buy.id.toString()} ↔ Sell #${item.sell.id.toString()}: ${err?.message || err}`);
+        throw err;
+      }
     },
 
     /**
      * @param {any} item
      */
     describeWorkItem(item) {
-      return `buyId=${item.buy.id.toString()}, sellId=${item.sell.id.toString()}`;
+      return `Buy #${item.buy.id.toString()} ↔ Sell #${item.sell.id.toString()}`;
     }
   };
 }
